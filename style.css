@@ -1352,3 +1352,12 @@ body.app-blurred .secure {
 .bi-cred .pw-eye, .bi-cred [id^="pwcopy_"] { padding: 3px 9px; font-size: .74rem; }
 .bi-cred .bi-p.pw-mask { min-width: 74px; }
 .dd-case .bi-cell { min-width: 0; margin-top: 4px; }
+
+/* ===== คืนบัญชีทั้งหมด (ผู้ดูแล) ===== */
+.rel-all-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 16px;
+  border-radius: var(--radius-sm); background: var(--warn-soft); color: #9a5a12; font-size: .9rem; }
+.rel-all-bar svg { width: 18px; height: 18px; flex: none; }
+.rel-all-bar .btn { margin-left: auto; }
+.bi-cell-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.rel-all-bar .btn-warn { background: var(--warn); color: #fff; }
+.rel-all-bar .btn-warn:hover { filter: brightness(1.05); }

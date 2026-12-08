@@ -110,7 +110,9 @@ async function api(action, params) {
       ? await sb.rpc('admin_update_booking', { p: params })
       : action === 'adminUsers'
         ? await sb.rpc('admin_users', { action: params.op, p: params })
-        : await sb.rpc('api', { action, p: params });
+        : action === 'biReleaseBulk'   // คืนบัญชีหลายรายการ (ผู้ดูแล) — ไฟล์ 09_bi_release_all.sql
+          ? await sb.rpc('admin_bi_release', { p: params })
+          : await sb.rpc('api', { action, p: params });
     if (error) return { error: error.message || 'เกิดข้อผิดพลาดจากเซิร์ฟเวอร์' };
     // หมดสิทธิ์ระหว่างใช้งาน (session หมดอายุ / ถูกระงับ) → ออกจากระบบอัตโนมัติ
     if (data && ['AUTH', 'DOMAIN', 'NOUSER'].indexOf(data.code) !== -1 && State.user && action !== 'me') {
@@ -1993,14 +1995,20 @@ Views._tbiRender = function (m, d) {
     const sList = list.filter(a => a.account_type === 'student');
     const pgT = paginate('bi_t', tList);
     const pgS = paginate('bi_s', sList);
+    const inUse = arr => arr.filter(a => a.status !== 'available').length;
+    const relBtn = (scope, n) => n ? `<span class="topbar-spacer"></span>
+          <button class="btn btn-warn btn-sm" onclick="Views.biReleaseBulk('${scope}')">คืนบัญชีทั้งหมด (${n})</button>` : '';
+    const nAll = inUse(list);
     listHtml = `
+      ${nAll ? `<div class="rel-all-bar">${svg(I.info)}<span>มีบัญชีที่ใช้งานอยู่ / รออนุมัติ <b>${nAll}</b> บัญชี (อาจารย์ ${inUse(tList)} · นักศึกษา ${inUse(sList)})</span>
+        <button class="btn btn-warn btn-sm" onclick="Views.biReleaseBulk('all')">คืนบัญชีทั้งหมดทุกประเภท (${nAll})</button></div>` : ''}
       <div class="card" style="margin-bottom:16px">
-        <div class="section-head"><h3>${svg(I.user)} บัญชีสำหรับอาจารย์</h3><span class="hint">${tList.length} บัญชี</span></div>
+        <div class="section-head"><h3>${svg(I.user)} บัญชีสำหรับอาจารย์</h3><span class="hint">${tList.length} บัญชี</span>${relBtn('teacher', inUse(tList))}</div>
         <div class="bi-list">${tList.length ? pgT.slice.map(a => biCard(a, admin, typeBadge)).join('') : emptyState('🔑', 'ยังไม่มีบัญชีอาจารย์', '')}</div>
         ${pgT.html}
       </div>
       <div class="card">
-        <div class="section-head"><h3>${svg(I.cap)} บัญชีสำหรับนักศึกษา</h3><span class="hint">${sList.length} บัญชี</span></div>
+        <div class="section-head"><h3>${svg(I.cap)} บัญชีสำหรับนักศึกษา</h3><span class="hint">${sList.length} บัญชี</span>${relBtn('student', inUse(sList))}</div>
         <div class="bi-list">${sList.length ? pgS.slice.map(a => biCard(a, admin, typeBadge)).join('') : emptyState('🔑', 'ยังไม่มีบัญชีนักศึกษา', '')}</div>
         ${pgS.html}
       </div>`;
@@ -2116,6 +2124,23 @@ Views.biRelease = function (id) {
   confirmModal('คืนบัญชี', 'ปล่อยบัญชีนี้กลับเป็นสถานะว่าง?', 'คืนบัญชี', async () => {
     const r = await api('releaseBIAccount', { account_id: id, role: State.user.role, user_id: State.user.user_id });
     if (r.error) return toast(r.error, 'err'); invalidateData(); toast('คืนบัญชีแล้ว', 'ok'); App.go('tbi');
+  });
+};
+/* คืนบัญชีหลายรายการในครั้งเดียว (ผู้ดูแลระบบ) */
+Views.biReleaseBulk = function (scope, bookingId) {
+  if (!isAdmin()) return;
+  const list = State._biList || [];
+  const inUse = list.filter(a => a.status !== 'available' && (scope === 'all' || a.account_type === scope));
+  const label = bookingId ? 'บัญชีทั้งหมดของการจองนี้'
+    : scope === 'teacher' ? `บัญชีอาจารย์ทั้งหมด ${inUse.length} บัญชี`
+    : scope === 'student' ? `บัญชีนักศึกษาทั้งหมด ${inUse.length} บัญชี`
+    : `บัญชีทั้งหมดทุกประเภท ${inUse.length} บัญชี`;
+  confirmModal('คืนบัญชีทั้งหมด', `คืน${label} ให้กลับเป็นสถานะว่าง? ผู้ที่ถือบัญชีอยู่จะใช้บัญชีเหล่านี้ไม่ได้ทันที`, 'คืนบัญชีทั้งหมด', async () => {
+    const r = await api('biReleaseBulk', bookingId ? { booking_id: bookingId } : { scope });
+    if (!r || r.error) return toast((r && r.error) || 'คืนบัญชีไม่สำเร็จ', 'err');
+    invalidateData();
+    toast(`คืนบัญชีแล้ว ${r.released || 0} บัญชี`, 'ok');
+    App.go(State.view);
   });
 };
 Views.biDelete = function (id) {
@@ -2363,7 +2388,9 @@ function biCellAdmin(b, max) {
   const nLive = items.filter(i => i.live).length;
   // คัดลอกทั้งหมดในครั้งเดียว: เฉพาะผู้ดูแล (ผู้จองใช้ "คัดลอกไปใช้" ทีละบัญชีตามนโยบายความปลอดภัย)
   return `<div class="bi-cell">${groups}
-    ${nLive && isAdmin() ? `<button type="button" class="btn btn-ghost btn-sm bi-copyall" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด</button>` : ''}</div>`;
+    ${nLive && isAdmin() ? `<div class="bi-cell-acts">
+      <button type="button" class="btn btn-ghost btn-sm bi-copyall" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด</button>
+      <button type="button" class="btn btn-warn btn-sm" onclick="Views.biReleaseBulk('all', '${esc(b.booking_id)}')">คืนบัญชีทั้งหมด</button></div>` : ''}</div>`;
 }
 function biCredText(b) {
   const items = biAssigned(b).filter(i => i.live);
@@ -2410,7 +2437,8 @@ App.biCredModal = async function (id) {
       <h3 style="display:flex;align-items:center;gap:8px">${svg(I.key)} บัญชี BI ของการจอง</h3>
       <p class="modal-sub"><b>${esc(b.name)}</b> · ${fmtThaiShort(b.date)} · ${esc(b.start_time)}–${esc(b.end_time)}</p>
       ${groups}
-      ${isAdmin() && items.some(i => i.live) ? `<button class="btn btn-primary btn-block" style="margin-top:12px" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด (User + Password)</button>` : ''}
+      ${isAdmin() && items.some(i => i.live) ? `<button class="btn btn-primary btn-block" style="margin-top:12px" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด (User + Password)</button>
+      <button class="btn btn-warn btn-block" style="margin-top:8px" onclick="App._closeModal();Views.biReleaseBulk('all', '${esc(b.booking_id)}')">คืนบัญชีทั้งหมดของการจองนี้ (${items.filter(i => i.live).length})</button>` : ''}
     </div>`, true);
   if (!isAdmin()) { App._secureGuards(); App._wmApply && App._wmApply(); }
 };
@@ -2854,6 +2882,16 @@ const MockAPI = (function () {
         // ตรงกับเซิร์ฟเวอร์: ผู้ใช้ทั่วไปเห็นเฉพาะบัญชีที่ตนถืออยู่ (ทุกประเภท)
         if (role !== 'admin') list = list.filter(a => a.holder_id !== '' && a.holder_id === uid);
         return { accounts: list };
+      }
+      case 'biReleaseBulk': {
+        let ids = [];
+        if (p.booking_id) {
+          const bk = bookings.find(x => x.booking_id === p.booking_id); if (!bk) return { error: 'ไม่พบการจองนี้' };
+          const names = String(bk.bi_account || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+          ids = biAccounts.filter(a => names.indexOf(String(a.username).toLowerCase()) >= 0 && a.holder_id === bk.user_id && a.status !== 'available').map(a => a.account_id);
+        } else ids = biAccounts.filter(a => a.status !== 'available' && (p.scope === 'all' || a.account_type === p.scope)).map(a => a.account_id);
+        biAccounts.forEach(a => { if (ids.indexOf(a.account_id) >= 0) { a.status = 'available'; a.holder_id = ''; a.holder_name = ''; } });
+        return { ok: true, released: ids.length };
       }
       case 'addBIAccount': {
         if (p.role !== 'admin') return { error: 'เฉพาะผู้ดูแลระบบเท่านั้น' };

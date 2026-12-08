@@ -1020,7 +1020,7 @@ App.checkIn = async function (id) {
 /* ---------- ปฏิทินเต็มเดือน (ใช้ร่วม น.ศ./อาจารย์/ผู้ดูแล)
      คลิกวันเพื่อดูรายละเอียดเป็นป็อบอัพ ---------- */
 Views.scal = function (m) { renderMonth(m, false); };
-Views.tcal = function (m) { renderMonth(m, true); };
+Views.tcal = function (m) { loadBIMap(true); renderMonth(m, true); };
 
 async function renderMonth(m, staff) {
   const base = State.calMonth;
@@ -1103,7 +1103,7 @@ App.dayDetail = function (iso) {
       </div>
       ${b.supervisor ? `<div class="dd-case" style="color:var(--muted)">อาจารย์ผู้ควบคุม: ${esc(b.supervisor)}</div>` : ''}
       ${b.group_members ? `<div class="dd-case" style="color:var(--muted)">กลุ่ม: ${esc(b.group_members)}</div>` : ''}
-      ${b.bi_account ? `<div class="dd-case ${isAdmin() ? '' : 'secure'}">${svg(I.key)} บัญชี BI: <b>${esc(b.bi_account)}</b></div>` : ''}
+      ${b.bi_account ? (canSeeCreds(b) && State._biByName ? `<div class="dd-case">${(State._bkCache[b.booking_id] = b, biCellAdmin(b, 3))}</div>` : `<div class="dd-case ${isAdmin() ? '' : 'secure'}">${svg(I.key)} บัญชี BI: <b>${esc(b.bi_account)}</b></div>`) : ''}
       ${act}
     </div>`;
   }).join('') : `<div class="dd-slot"><div class="dd-empty">ยังไม่มีการจองในวันนี้</div></div>`;
@@ -1150,7 +1150,7 @@ Views._tdashRender = function (m, d) {
 Views.tbookings = async function (m) {
   State._tFilter = State._tFilter || 'all';
   // ผู้ดูแล: โหลดรายการบัญชี BI (พร้อมรหัสผ่าน) ไว้ในหน่วยความจำ เพื่อแสดงในคอลัมน์ "บัญชี BI"
-  const mp = isAdmin() ? loadBIMap(true) : null;
+  const mp = loadBIMap(true);
   const tok = State._navToken;
   await viewSWR('v:tbookings', async () => {
     const [bk] = await Promise.all([api('getBookings', {}), mp]);
@@ -2005,13 +2005,21 @@ Views._tbiRender = function (m, d) {
         ${pgS.html}
       </div>`;
   } else {
-    const pg = paginate('bi_my', list);
-    listHtml = `
-      <div class="card">
-        <div class="section-head"><h3>${svg(I.key)} บัญชีที่ได้รับมอบหมาย</h3><span class="hint">${list.length} บัญชี</span></div>
-        <div class="bi-list secure">${list.length ? pg.slice.map(a => biCard(a, admin, typeBadge)).join('') : emptyState('🔑', 'ยังไม่มีบัญชีที่ได้รับมอบหมาย', 'จองคิวและระบุจำนวนบัญชี BI ที่ต้องการ ผู้ดูแลระบบจะจ่ายบัญชีให้เมื่ออนุมัติ')}</div>
+    // อาจารย์/นักศึกษา: แยกบัญชีที่ได้รับเป็น "บัญชีอาจารย์" และ "บัญชีนักศึกษา"
+    const tMy = list.filter(a => a.account_type === 'teacher');
+    const sMy = list.filter(a => a.account_type !== 'teacher');
+    const sec = (key, arr, ic, title) => {
+      if (!arr.length) return '';
+      const pg = paginate(key, arr);
+      return `<div class="card" style="margin-bottom:16px">
+        <div class="section-head"><h3>${svg(ic)} ${title}</h3><span class="hint">${arr.length} บัญชี</span></div>
+        <div class="bi-list secure">${pg.slice.map(a => biCard(a, admin, typeBadge)).join('')}</div>
         ${pg.html}
       </div>`;
+    };
+    listHtml = list.length
+      ? sec('bi_my_t', tMy, I.user, 'บัญชีอาจารย์ที่ได้รับ') + sec('bi_my_s', sMy, I.cap, 'บัญชีนักศึกษาที่ได้รับ')
+      : `<div class="card">${emptyState('🔑', 'ยังไม่มีบัญชีที่ได้รับมอบหมาย', 'จองคิวและระบุจำนวนบัญชี BI ที่ต้องการ ผู้ดูแลระบบจะจ่ายบัญชีให้เมื่ออนุมัติ')}</div>`;
   }
 
   m.innerHTML = `
@@ -2296,21 +2304,44 @@ function teacherBookingCard(b) {
    รหัสผ่านอยู่ในหน่วยความจำเท่านั้น ไม่บันทึกลง cache ของเบราว์เซอร์
    ========================================================= */
 State._biByName = null;
+/* ผู้ดูแล: ได้ทุกบัญชี · อาจารย์/นักศึกษา: เซิร์ฟเวอร์ส่งเฉพาะบัญชีที่ตนถือ (มีรหัสผ่านเมื่ออนุมัติแล้ว) */
 async function loadBIMap(force) {
-  if (!isAdmin()) return null;
+  if (!State.user) return null;
   if (State._biByName && !force) return State._biByName;
-  const r = await api('getBIAccounts', { role: 'admin', user_id: State.user.user_id });
+  const r = await api('getBIAccounts', { role: State.user.role, user_id: State.user.user_id });
   if (!r || r.error) return State._biByName;
   const map = {};
-  (r.accounts || []).forEach(a => { map[String(a.username || '').trim().toLowerCase()] = a; });
+  State._pwMap = State._pwMap || {}; State._unMap = State._unMap || {};
+  (r.accounts || []).forEach(a => {
+    map[String(a.username || '').trim().toLowerCase()] = a;
+    if (a.password !== undefined) { State._pwMap[a.account_id] = a.password; State._unMap[a.account_id] = a.username; }
+  });
   State._biByName = map;
   return map;
+}
+/* ใครเห็นรายละเอียดบัญชีของการจองนี้: ผู้ดูแลทุกการจอง · ผู้จองเห็นเฉพาะการจองของตัวเอง */
+function canSeeCreds(b) { return isAdmin() || (State.user && String(b.user_id) === String(State.user.user_id)); }
+/* แถวบัญชี 1 รายการ: ผู้ดูแลเห็นรหัสตรง ๆ · ผู้จองเห็นแบบปลอดภัย (กดค้างเพื่อดู / คัดลอกไปใช้ + ลายน้ำ) */
+function biCredRow(i, tag) {
+  tag = tag || 'div';
+  if (!i.live) return `<${tag} class="bi-cred off"><span class="bi-u">${esc(i.name)}</span><span class="bi-p-off">${esc(i.why)}</span></${tag}>`;
+  if (isAdmin()) return `<${tag} class="bi-cred"><span class="bi-u">${esc(i.name)}</span><code class="bi-p">${esc(i.acc.password || '')}</code></${tag}>`;
+  const id = esc(String(i.acc.account_id));
+  return `<${tag} class="bi-cred bi-pass secure" id="pwrow_${id}">
+      <span class="bi-u">${esc(i.name)}</span>
+      <code class="bi-p pw-mask" id="pw_${id}">••••••••</code>
+      <button class="btn btn-soft btn-sm pw-eye" type="button"
+        onpointerdown="App.pwShow('${id}')" onpointerup="App.pwHide('${id}')"
+        onpointercancel="App.pwHide('${id}')" onpointerleave="App.pwHide('${id}')">กดค้างเพื่อดู</button>
+      <button class="btn btn-primary btn-sm" type="button" id="pwcopy_${id}" onclick="App.pwCopy('${id}')">คัดลอกไปใช้</button>
+      <span class="pw-wm">ผู้ดู: ${esc(State.user.name)}</span>
+    </${tag}>`;
 }
 function biAssigned(b) {
   const map = State._biByName || {};
   return String(b.bi_account || '').split(',').map(x => x.trim()).filter(Boolean).map(n => {
     const a = map[n.toLowerCase()];
-    const live = !!(a && b.status === 'approved' && a.status === 'approved' && String(a.holder_id) === String(b.user_id));
+    const live = !!(a && a.password !== undefined && b.status === 'approved' && a.status === 'approved' && String(a.holder_id) === String(b.user_id));
     const why = live ? '' : (!a ? 'ไม่พบบัญชีนี้' : (b.status !== 'approved' ? 'การจองไม่ได้อยู่ในสถานะอนุมัติ' : 'คืนบัญชีแล้ว'));
     return { name: n, acc: a, type: a ? a.account_type : 'other', live, why };
   });
@@ -2325,16 +2356,14 @@ function biCellAdmin(b, max) {
     const shown = max ? g.slice(0, max) : g;
     return `<div class="bi-grp">
       <div class="bi-grp-h ${type}">${svg(I[ic])}${label}<span class="bi-grp-n">${g.length}</span></div>
-      ${shown.map(i => `<div class="bi-cred${i.live ? '' : ' off'}">
-          <span class="bi-u">${esc(i.name)}</span>
-          ${i.live ? `<code class="bi-p">${esc(i.acc.password || '')}</code>` : `<span class="bi-p-off">${esc(i.why)}</span>`}
-        </div>`).join('')}
+      ${shown.map(i => biCredRow(i)).join('')}
       ${g.length > shown.length ? `<button type="button" class="bi-more" onclick="App.biCredModal('${esc(b.booking_id)}')">+ อีก ${g.length - shown.length} บัญชี · ดูทั้งหมด</button>` : ''}
     </div>`;
   }).join('');
   const nLive = items.filter(i => i.live).length;
+  // คัดลอกทั้งหมดในครั้งเดียว: เฉพาะผู้ดูแล (ผู้จองใช้ "คัดลอกไปใช้" ทีละบัญชีตามนโยบายความปลอดภัย)
   return `<div class="bi-cell">${groups}
-    ${nLive ? `<button type="button" class="btn btn-ghost btn-sm bi-copyall" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด</button>` : ''}</div>`;
+    ${nLive && isAdmin() ? `<button type="button" class="btn btn-ghost btn-sm bi-copyall" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด</button>` : ''}</div>`;
 }
 function biCredText(b) {
   const items = biAssigned(b).filter(i => i.live);
@@ -2359,13 +2388,16 @@ App.biCredCopyOne = async function (id, idx) {
   catch (e) { toast('เบราว์เซอร์ไม่อนุญาตให้คัดลอกอัตโนมัติ', 'err'); }
 };
 App.biCredModal = async function (id) {
-  if (!isAdmin()) return;
   const b = State._bkCache[id]; if (!b) return toast('ไม่พบการจองนี้', 'err');
+  if (!canSeeCreds(b)) return;
   await loadBIMap();
   const items = biAssigned(b);
   const groups = BI_GROUPS.map(([type, label, ic]) => {
     const g = items.map((i, idx) => Object.assign({ idx }, i)).filter(i => i.type === type);
     if (!g.length) return '';
+    if (!isAdmin()) return `<div class="bi-grp">
+      <div class="bi-grp-h ${type}">${svg(I[ic])}${label}<span class="bi-grp-n">${g.length}</span></div>
+      ${g.map(i => biCredRow(i)).join('')}</div>`;
     return `<div class="bi-grp">
       <div class="bi-grp-h ${type}">${svg(I[ic])}${label}<span class="bi-grp-n">${g.length}</span></div>
       <table class="bi-tbl"><thead><tr><th>#</th><th>User</th><th>Password</th><th></th></tr></thead><tbody>
@@ -2378,8 +2410,9 @@ App.biCredModal = async function (id) {
       <h3 style="display:flex;align-items:center;gap:8px">${svg(I.key)} บัญชี BI ของการจอง</h3>
       <p class="modal-sub"><b>${esc(b.name)}</b> · ${fmtThaiShort(b.date)} · ${esc(b.start_time)}–${esc(b.end_time)}</p>
       ${groups}
-      ${items.some(i => i.live) ? `<button class="btn btn-primary btn-block" style="margin-top:12px" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด (User + Password)</button>` : ''}
+      ${isAdmin() && items.some(i => i.live) ? `<button class="btn btn-primary btn-block" style="margin-top:12px" onclick="App.biCredCopy('${esc(b.booking_id)}')">${svg(I.doc)}คัดลอกทั้งหมด (User + Password)</button>` : ''}
     </div>`, true);
+  if (!isAdmin()) { App._secureGuards(); App._wmApply && App._wmApply(); }
 };
 
 function rowBooking(b) {
@@ -2403,7 +2436,7 @@ function rowBooking(b) {
     <td>${esc(b.name)}<div style="font-size:.78rem;color:var(--muted)">${esc(b.user_id)}</div></td>
     <td>${esc(b.subject_case || '—')}</td>
     <td>${esc(b.supervisor || '—')}</td>
-    <td>${b.bi_account ? (isAdmin() && State._biByName ? biCellAdmin(b, 3) : `<span class="${isAdmin() ? '' : 'secure'}">${esc(b.bi_account)}</span>`) : (biReqText(b) ? `<span style="color:var(--muted)">ขอ ${esc(biReqText(b))}</span>` : '<span style="color:var(--muted)">—</span>')}</td>
+    <td>${b.bi_account ? (canSeeCreds(b) && State._biByName ? biCellAdmin(b, 3) : `<span class="${isAdmin() ? '' : 'secure'}">${esc(b.bi_account)}</span>`) : (biReqText(b) ? `<span style="color:var(--muted)">ขอ ${esc(biReqText(b))}</span>` : '<span style="color:var(--muted)">—</span>')}</td>
     <td>${statusBadge(b.status)}</td>
     <td>${b.checked_in === 'yes' ? '<span class="badge in">มาแล้ว</span>' : '<span style="color:var(--muted)">—</span>'}</td>
     <td><div class="row-actions">${act}</div></td>
@@ -2818,8 +2851,8 @@ const MockAPI = (function () {
           if (role === 'admin' || (a.status === 'approved' && a.holder_id === uid)) o.password = a.password;
           return o;
         });
-        if (role === 'teacher') list = list.filter(a => a.account_type === 'teacher');
-        if (role === 'student') list = list.filter(a => a.account_type === 'student');
+        // ตรงกับเซิร์ฟเวอร์: ผู้ใช้ทั่วไปเห็นเฉพาะบัญชีที่ตนถืออยู่ (ทุกประเภท)
+        if (role !== 'admin') list = list.filter(a => a.holder_id !== '' && a.holder_id === uid);
         return { accounts: list };
       }
       case 'addBIAccount': {
